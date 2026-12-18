@@ -11,15 +11,13 @@ try:
 except ImportError as err:
     IMPORT_ERROR = err
 
-# Metrics understood by `xpu-smi dump -m`:
-# 0. GPU Utilization (%), per tile; device-level averages tiles.
-# 1. GPU Power (W)
-# 3. GPU Core Temperature (Celsius)
-# 5. GPU Memory Utilization (%)
-# 18. GPU Memory Used (MiB)
-# Utilization and temperature require elevated privileges on some systems
-# and show up as "N/A" otherwise; everything degrades to 0.
-_XPU_SMI_METRICS = ["0", "1", "3", "5", "18"]
+# Per-GPU fields read with xpu-smi 2.x's `--query-gpu` (one device a call: `--id=-1` is refused).
+# power.draw is the card's power, averaged by xpu-smi from the driver's energy counter.
+# Utilization and temperature need elevated privileges on some systems and read "N/A"
+# otherwise; everything degrades to 0.
+_XPU_SMI_FIELDS = (
+    "index,utilization.gpu,power.draw,temperature.gpu,utilization.memory,memory.used"
+)
 
 
 def _parse(val, type, default):
@@ -29,70 +27,52 @@ def _parse(val, type, default):
         return default
 
 
-def _smi_rows():
-    """Best-effort `xpu-smi dump` rows, one per device.
+def _smi_rows(device_ids):
+    """Best-effort xpu-smi rows, one per device in `device_ids` (xpu-smi's ids).
 
-    Returns a list of dicts keyed by metric name, ordered like the
-    devices dpctl reports, or an empty list when xpu-smi is missing or
-    the output cannot be parsed.
+    Returns a list of dicts keyed by metric name, or an empty list when
+    xpu-smi is missing or its output cannot be parsed.
     """
     if shutil.which("xpu-smi") is None:
         return []
 
-    try:
-        output = subprocess.check_output(
-            [
-                "xpu-smi",
-                "dump",
-                "-d",
-                "-1",  # All devices
-                "-m",
-                ",".join(_XPU_SMI_METRICS),
-                "-n",
-                "1",  # Run once
-            ],
-            text=True,
-            stderr=subprocess.DEVNULL,  # xpu-smi prints privilege warnings on stderr
-            timeout=30,
-        )
-    except Exception:
-        return []
-
-    lines = [line.strip() for line in output.splitlines() if line.strip()]
-
-    if len(lines) < 2:
-        return []
-
-    # Header: Timestamp, DeviceId, then one column per requested metric.
-    header = [column.strip().lower() for column in lines[0].split(",")]
-    if not header[1:2] == ["deviceid"]:
-        return []
-
     rows = []
-    for line in lines[1:]:
-        fields = [field.strip() for field in line.split(",")]
-        if len(fields) != len(header):
-            continue
-
+    for dev_id in device_ids:
         try:
-            device_id = int(fields[1])
-        except ValueError:
+            output = subprocess.check_output(
+                [
+                    "xpu-smi",
+                    f"--query-gpu={_XPU_SMI_FIELDS}",
+                    f"--id={dev_id}",
+                    "--format=csv,noheader,nounits",
+                ],
+                text=True,
+                stderr=subprocess.DEVNULL,  # xpu-smi prints privilege warnings on stderr
+                timeout=30,
+            )
+        except Exception:
             continue
 
-        metrics = fields[2:]
-        # Pad/truncate defensively if the vendor tool omits a metric.
-        get = lambda i: metrics[i] if i < len(metrics) else "N/A"
+        for line in output.splitlines():
+            fields = [field.strip() for field in line.split(",")]
+            if len(fields) != 6:
+                continue
 
-        rows.append(
-            {
-                "device": device_id,
-                "utilization": _parse(get(0), float, 0) / 100,
-                "power": _parse(get(1), float, 0),
-                "temperature": _parse(get(2), float, 0),
-                "memory_utilization": _parse(get(3), float, 0) / 100,
-                "memory_used": _parse(get(4), float, 0),
-            }
-        )
+            try:
+                device_id = int(fields[0])
+            except ValueError:
+                continue
+
+            rows.append(
+                {
+                    "device": device_id,
+                    "utilization": _parse(fields[1], float, 0) / 100,
+                    "power": _parse(fields[2], float, 0),
+                    "temperature": _parse(fields[3], float, 0),
+                    "memory_utilization": _parse(fields[4], float, 0) / 100,
+                    "memory_used": _parse(fields[5], float, 0),
+                }
+            )
 
     return rows
 
@@ -105,11 +85,11 @@ def query_gpu_data(gpus, device_ids=None):
     `self.device_ids` holds that physical id. Without this mapping the visible
     device would be looked up under the wrong id (or dropped entirely).
     """
-    rows = _smi_rows()
-    by_device = {row.pop("device"): row for row in rows}
-
     if device_ids is None:
         device_ids = list(range(len(gpus)))
+
+    rows = _smi_rows(device_ids)
+    by_device = {row.pop("device"): row for row in rows}
 
     data = []
     for pos, gpu in enumerate(gpus):
