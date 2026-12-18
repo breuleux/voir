@@ -15,7 +15,9 @@ except ImportError as err:
 # power.draw is the card's power, averaged by xpu-smi from the driver's energy counter.
 # Utilization and temperature need elevated privileges on some systems and read "N/A"
 # otherwise; everything degrades to 0.
-_XPU_SMI_FIELDS = "index,utilization.gpu,power.draw,temperature.gpu,utilization.memory,memory.used"
+_XPU_SMI_FIELDS = (
+    "index,utilization.gpu,power.draw,temperature.gpu,utilization.memory,memory.used"
+)
 
 
 def _parse(val, type, default):
