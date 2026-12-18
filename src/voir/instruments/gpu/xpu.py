@@ -1,8 +1,6 @@
-import glob
 import os
 import shutil
 import subprocess
-import time
 
 from .common import NotAvailable
 
@@ -13,15 +11,11 @@ try:
 except ImportError as err:
     IMPORT_ERROR = err
 
-# Metrics understood by `xpu-smi dump -m`:
-# 0. GPU Utilization (%), per tile; device-level averages tiles.
-# 1. GPU Power (W)
-# 3. GPU Core Temperature (Celsius)
-# 5. GPU Memory Utilization (%)
-# 18. GPU Memory Used (MiB)
-# Utilization and temperature require elevated privileges on some systems
-# and show up as "N/A" otherwise; everything degrades to 0.
-_XPU_SMI_METRICS = ["0", "1", "3", "5", "18"]
+# Per-GPU fields read with xpu-smi 2.x's `--query-gpu` (one device a call: `--id=-1` is refused).
+# power.draw is the card's power, averaged by xpu-smi from the driver's energy counter.
+# Utilization and temperature need elevated privileges on some systems and read "N/A"
+# otherwise; everything degrades to 0.
+_XPU_SMI_FIELDS = "index,utilization.gpu,power.draw,temperature.gpu,utilization.memory,memory.used"
 
 
 def _parse(val, type, default):
@@ -31,103 +25,45 @@ def _parse(val, type, default):
         return default
 
 
-def _smi_rows():
-    """Best-effort `xpu-smi dump` rows, one per device.
+def _smi_rows(device_ids):
+    """Best-effort xpu-smi rows, one per device in `device_ids` (xpu-smi's ids).
 
-    Returns a list of dicts keyed by metric name, ordered like the
-    devices dpctl reports, or an empty list when xpu-smi is missing or
-    the output cannot be parsed.
+    Returns a list of dicts keyed by metric name, or an empty list when
+    xpu-smi is missing or its output cannot be parsed.
     """
     if shutil.which("xpu-smi") is None:
         return []
 
-    try:
-        output = subprocess.check_output(
-            [
-                "xpu-smi",
-                "dump",
-                "-d",
-                "-1",  # All devices
-                "-m",
-                ",".join(_XPU_SMI_METRICS),
-                "-n",
-                "1",  # Run once
-            ],
-            text=True,
-            stderr=subprocess.DEVNULL,  # xpu-smi prints privilege warnings on stderr
-            timeout=30,
-        )
-    except Exception:
-        return []
-
-    lines = [line.strip() for line in output.splitlines() if line.strip()]
-
-    if len(lines) < 2:
-        return []
-
-    # Header: Timestamp, DeviceId, then one column per requested metric.
-    header = [column.strip().lower() for column in lines[0].split(",")]
-    if not header[1:2] == ["deviceid"]:
-        return []
-
-    rows = []
-    for line in lines[1:]:
-        fields = [field.strip() for field in line.split(",")]
-        if len(fields) != len(header):
-            continue
-
-        try:
-            device_id = int(fields[1])
-        except ValueError:
-            continue
-
-        metrics = fields[2:]
-        # Pad/truncate defensively if the vendor tool omits a metric.
-        get = lambda i: metrics[i] if i < len(metrics) else "N/A"
-
-        rows.append(
-            {
-                "device": device_id,
-                "utilization": _parse(get(0), float, 0) / 100,
-                "power": _parse(get(1), float, 0),
-                "temperature": _parse(get(2), float, 0),
-                "memory_utilization": _parse(get(3), float, 0) / 100,
-                "memory_used": _parse(get(4), float, 0),
-            }
-        )
-
-    return rows
-
-
-# xpu-smi 2.x dropped `dump -d/-m/-n` and the numeric metric ids: per-GPU fields are read with
-# `xpu-smi --query-gpu=<fields> --id=<n>` (one device a call; `--id=-1` is refused).
-_XPU_SMI_FIELDS = "index,utilization.gpu,power.draw,temperature.gpu,utilization.memory,memory.used"
-_smi_cli = None  # "dump" (1.x) or "query" (2.x), whichever answered first
-
-
-def _smi_rows_query(device_ids):
     rows = []
     for dev_id in device_ids:
         try:
             output = subprocess.check_output(
-                ["xpu-smi", f"--query-gpu={_XPU_SMI_FIELDS}", f"--id={dev_id}", "--format=csv,noheader,nounits"],
+                [
+                    "xpu-smi",
+                    f"--query-gpu={_XPU_SMI_FIELDS}",
+                    f"--id={dev_id}",
+                    "--format=csv,noheader,nounits",
+                ],
                 text=True,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,  # xpu-smi prints privilege warnings on stderr
                 timeout=30,
             )
         except Exception:
             continue
+
         for line in output.splitlines():
             fields = [field.strip() for field in line.split(",")]
             if len(fields) != 6:
                 continue
+
             try:
-                device = int(fields[0])
+                device_id = int(fields[0])
             except ValueError:
                 continue
+
             rows.append(
                 {
-                    "device": device,
+                    "device": device_id,
                     "utilization": _parse(fields[1], float, 0) / 100,
                     "power": _parse(fields[2], float, 0),
                     "temperature": _parse(fields[3], float, 0),
@@ -135,84 +71,8 @@ def _smi_rows_query(device_ids):
                     "memory_used": _parse(fields[5], float, 0),
                 }
             )
+
     return rows
-
-
-def _smi_rows_any(device_ids):
-    """xpu-smi rows with whichever command line the installed xpu-smi understands."""
-    global _smi_cli
-    if shutil.which("xpu-smi") is None:
-        return []
-    if _smi_cli in (None, "dump"):
-        rows = _smi_rows()
-        if rows:
-            _smi_cli = "dump"
-            return rows
-        if _smi_cli == "dump":
-            return []
-    rows = _smi_rows_query(device_ids)
-    if rows:
-        _smi_cli = "query"
-    return rows
-
-
-def _hwmon_energy_counters():
-    """The kernel driver's card energy counter of each Intel GPU, in PCI address order: [path, ...].
-
-    xe (and i915 on discrete cards) publish a cumulative energy counter in microjoules,
-    /sys/class/hwmon/hwmonN/energyK_input, readable without privileges. The "card" domain is the
-    whole board; the first counter is used when there are no labels. Level Zero numbers the GPUs
-    in PCI address order, so position i is device i.
-    """
-    found = []
-    for hwmon in glob.glob("/sys/class/hwmon/hwmon*"):
-        try:
-            with open(os.path.join(hwmon, "name")) as f:
-                if f.read().strip() not in ("xe", "i915"):
-                    continue
-            address = os.path.basename(os.path.realpath(os.path.join(hwmon, "device")))
-        except OSError:
-            continue
-        counters = sorted(glob.glob(os.path.join(hwmon, "energy*_input")))
-        if not counters:
-            continue
-        chosen = counters[0]
-        for counter in counters:
-            try:
-                with open(counter.replace("_input", "_label")) as f:
-                    if f.read().strip() == "card":
-                        chosen = counter
-                        break
-            except OSError:
-                pass
-        found.append((address, chosen))
-    return [path for _, path in sorted(found)]
-
-
-_energy_paths = None
-_energy_last = {}  # path -> (time, microjoules)
-
-
-def _hwmon_power(dev_id):
-    """Mean card power (W) since the previous call for this device, from its energy counter; None
-    on the first call or when there is no counter."""
-    global _energy_paths
-    if _energy_paths is None:
-        _energy_paths = _hwmon_energy_counters()
-    if dev_id >= len(_energy_paths):
-        return None
-    path = _energy_paths[dev_id]
-    try:
-        with open(path) as f:
-            energy = int(f.read().strip())
-    except (OSError, ValueError):
-        return None
-    now = time.monotonic()
-    last = _energy_last.get(path)
-    _energy_last[path] = (now, energy)
-    if last is None or now <= last[0] or energy < last[1]:  # first reading, or the counter was reset
-        return None
-    return (energy - last[1]) / 1e6 / (now - last[0])
 
 
 def query_gpu_data(gpus, device_ids=None):
@@ -226,7 +86,7 @@ def query_gpu_data(gpus, device_ids=None):
     if device_ids is None:
         device_ids = list(range(len(gpus)))
 
-    rows = _smi_rows_any(device_ids)
+    rows = _smi_rows(device_ids)
     by_device = {row.pop("device"): row for row in rows}
 
     data = []
@@ -248,8 +108,7 @@ def query_gpu_data(gpus, device_ids=None):
                     "memory": row.get("memory_utilization", 0),
                 },
                 "temperature": row.get("temperature", 0),
-                # the energy counter first: exact over the interval, and no xpu-smi needed
-                "power": next(p for p in (_hwmon_power(dev_id), row.get("power"), 0) if p is not None),
+                "power": row.get("power", 0),
                 "selection_variable": "ONEAPI_DEVICE_SELECTOR",
             }
         )
